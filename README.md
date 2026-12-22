@@ -189,6 +189,133 @@ Every device implements the same `Device` interface: `Open`, `Close`, `Read`, `W
 
 ---
 
+## Why I designed it this way
+
+Every big choice here copies a real OS idea, so running the simulator shows *why* real
+operating systems are built the way they are.
+
+### Why a soft interrupt (the `OS` class) instead of calling the kernel directly?
+
+A real program can't jump into kernel code. It can only trigger a soft interrupt (a system call
+instruction). The CPU then switches to privileged mode, and the kernel decides what happens.
+I wanted the same protection here:
+
+- **One way in.** Every request goes through `OS`, so the kernel can check it, log it, and
+  decide who runs next. That's what lets one place handle scheduling, security and cleanup.
+- **Userland never holds a kernel reference.** If programs could call `Kernel` methods
+  directly, any process could change the scheduler or another process's memory. The "leave a
+  note, then wake the kernel" pattern means a program can only *ask*.
+- **The caller stops while the kernel works.** On real hardware the CPU stops running the
+  program during a system call. Stopping the caller's thread copies that, and it lets the kernel
+  hand the CPU to a different process when the call finishes (after `Sleep()`, for example).
+
+### Why does the kernel run on its own thread?
+
+The kernel is a separate "mode", not just a library the program calls. If kernel code ran on
+the caller's thread, the caller would be the one choosing the next process and starting it,
+which means userland would control scheduling. Giving the kernel its own thread keeps the
+privileged code apart from the programs, the way kernel mode is apart from user mode on a real CPU.
+
+### Why a semaphore for every process?
+
+Java threads normally all run at once, and the JVM picks the order. A real single-core CPU runs
+exactly **one** process at a time, and the OS picks which one. Giving each process thread its own
+semaphore (permits start at 0) means a thread can't run until the kernel gives it a permit.
+That makes the Java threads behave like processes on one CPU, with the kernel fully in charge.
+
+### Why cooperative multitasking with a timer?
+
+Real preemptive scheduling depends on a hardware timer interrupt that can stop a program
+anywhere. Java has no safe way to freeze a thread at any point, so I split the job in two:
+
+- The **timer** (every 250 ms) plays the hardware interrupt. It only sets a flag that says "your
+  time is up".
+- The process gives up the CPU at the next `cooperate()` or `OS` call, which is a safe point.
+
+It's still the timer, not the program, that decides when a quantum is over, so CPU-hungry
+processes still get caught and demoted.
+
+### Why random, weighted scheduling instead of strict priority?
+
+With strict priority, a busy real-time process would keep background processes from *ever*
+running. That's called starvation. Picking a queue at random with weights (60/30/10, or 75/25)
+still favors important work, but every level gets some CPU time. It's simple, and you can see
+it working in the output.
+
+### Why demote processes?
+
+A program that uses its whole quantum over and over is doing heavy computation, not reacting to
+a user. Moving it down a level keeps the system responsive for programs that do short bursts of
+work and then sleep or wait. Calling `Sleep()` resets the count, so a well-behaved real-time
+program (like `SystemClock`) keeps its priority. Real schedulers, like the multilevel feedback
+queue, do the same thing.
+
+### Why a PCB that userland never sees?
+
+`UserlandProcess` is the *program*. The `PCB` is the *kernel's record about* the program: pid,
+priority, open devices, page table, messages. Keeping them separate means a program can't
+raise its own priority or read another process's page table. It also gives the kernel one
+place to clean up everything when a process ends.
+
+### Why is each result stored in the caller's PCB?
+
+At first the kernel's return value lived in one shared spot. A process that had just been
+switched out could wake up later and read a value that belonged to a *different* process's call.
+Saving each result in the caller's own PCB fixed that race. It's like saving a return value
+in the process's saved registers during a context switch.
+
+### Why a `Device` interface and a VFS?
+
+This is the Unix "everything is a file" idea. Every device has the same five operations, so
+programs use the random device and real files the same way, and the kernel doesn't need special
+code for each one. Adding a new device only means writing one class and teaching the VFS its
+name.
+
+### Why three layers of device ids?
+
+A process gets small numbers (0–9) that only mean something in **its own** table, like a Unix
+file descriptor. That keeps processes apart: process A's "device 0" and process B's
+"device 0" are different things, and a process can't guess its way into a device it never
+opened. Since the kernel owns all the mappings, it can close everything a process left open
+when it ends.
+
+### Why copy messages, and why does the kernel fill in the sender?
+
+- **Copying:** if the sender and receiver shared one message object, the sender could change it
+  after sending it. The `Ping` test does exactly that on purpose. Copying in the kernel keeps
+  processes from sharing memory.
+- **Kernel-stamped sender pid:** if a process could write its own sender pid, it could pretend
+  to be another process. The kernel already knows who's calling, so it fills that in.
+- **Blocking wait:** `WaitForMessage` takes the process off the CPU until a message arrives,
+  instead of letting it check in a loop and waste its quantum.
+
+### Why paging with a TLB?
+
+- **Paging** lets each process see a clean, contiguous address space while its pages are
+  scattered anywhere in physical memory. It also solves fragmentation: any free page works.
+- **The TLB** copies the hardware cache that makes paging fast. Most memory accesses hit the TLB
+  and never cross into the kernel. Only a miss calls `OS.GetMapping()`, like a page fault.
+- **The TLB is cleared on every task switch** because its entries belong to the process that
+  was running. Leaving them would let the next process read the old one's memory.
+
+### Why kill a process on a bad memory access?
+
+That's what a segmentation fault is for. A buggy or malicious process that touches memory it
+doesn't own must not be able to damage other processes or the kernel. Killing only that process
+(and freeing its devices and memory) keeps the rest of the system running.
+
+### Why lazy allocation and a swap file?
+
+- **Lazy allocation:** programs often ask for more memory than they actually use. Handing out
+  physical pages only on first touch means unused promises cost nothing.
+- **Swapping** lets the total memory of all processes go past physical RAM. The `swap` test
+  proves it with 2000 pages of data on a 1024-page machine, with every byte read back correctly.
+- **The swap file goes straight to the file system,** not through the VFS, so it doesn't use
+  up one of the 10 VFS slots that processes need. In a real OS, swap is also handled inside the
+  kernel, not opened like a normal file.
+
+---
+
 ## Project structure
 
 All source files are in `src/`.
@@ -216,9 +343,8 @@ These are simplifications on purpose, to keep the simulator small enough to read
   dynamic allocation.
 - **Pages are picked at random for swapping.** Real operating systems use smarter policies, such as
   LRU or the clock algorithm. Swap file pages are also never reused.
-- **Thread safety at the boundary.** Kernel calls go through one at a time, and each process's
-  result is stored in its own PCB. A process that was switched out can't pick up another
-  process's result.
+- **One kernel call at a time.** A lock lets only one system call into the kernel at once, like
+  a single-core kernel that handles one interrupt at a time.
 
 Running the tests creates `swapfile.dat` and some small test files (`*.dat`) in the working
 folder. They're ignored by git and safe to delete.
