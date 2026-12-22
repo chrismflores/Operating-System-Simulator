@@ -23,8 +23,8 @@ anyone can download it and watch each part of the OS work.
 You need **Java 17 or newer**. No other libraries are required.
 
 ```bash
-git clone <this repo>
-cd OperatingSystemSimulator
+git clone https://github.com/chrismflores/Operating-System-Simulator.git
+cd Operating-System-Simulator
 javac -d out src/*.java
 java -cp out Main
 ```
